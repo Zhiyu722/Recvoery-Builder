@@ -37,6 +37,10 @@ AVB_FOOTER_MAGIC = b"AVBf"
 AVB_FOOTER_SIZE = 64
 AVB_VBMETA_MAGIC = b"AVB0"
 AVB_PAGE_SIZE = 4096
+# avb_descriptor.h: 0 property, 1 hashtree, 2 hash, 3 kernel_cmdline, 4 chain
+AVB_DESCRIPTOR_NAMES = {0: "property", 1: "hashtree", 2: "hash",
+                        3: "kernel_cmdline", 4: "chain_partition"}
+AVB_PAYLOAD_DESCRIPTOR_TAGS = (1, 2)  # these hash the payload itself
 
 
 def align(x, page_size):
@@ -69,9 +73,11 @@ class AvbTail:
         uint64 vbmeta_size;
         uint8  reserved[28];         /* kept byte for byte from the template */
 
-    For this device the vbmeta carries no descriptors (descriptors_size == 0),
-    so the payload is not covered by a hash tree: the vendor ramdisk may be
-    rewritten freely and the signature never has to be recomputed.
+    The embedded vbmeta may be signed (authentication_data_block_size > 0).
+    That signature covers the vbmeta header and auxiliary data, not the
+    payload, so copying it is safe while descriptors_size == 0.  A hash or
+    hashtree descriptor covers the payload: once the ramdisk changes the
+    copied hash no longer matches and the image must be re-signed.
     """
 
     def __init__(self, version_major=1, version_minor=0, vbmeta=b"",
@@ -87,17 +93,85 @@ class AvbTail:
         self.source = source
 
     @property
-    def descriptors_size(self):
-        """Descriptors live at offset 96 of AvbVBMetaImageHeader (big endian u64)."""
+    def auth_size(self):
+        """authentication_data_block_size (signature), offset 12."""
+        if len(self.vbmeta) < 20:
+            return 0
+        return struct.unpack_from(">Q", self.vbmeta, 12)[0]
+
+    @property
+    def algorithm(self):
+        """algorithm_type, offset 28 (1 = RSA2048, 2 = RSA4096, ...)."""
+        if len(self.vbmeta) < 32:
+            return 0
+        return struct.unpack_from(">I", self.vbmeta, 28)[0]
+
+    @property
+    def signed(self):
+        return self.auth_size > 0
+
+    @property
+    def descriptors_offset(self):
+        """descriptors_offset, offset 96."""
         if len(self.vbmeta) < 104:
             return 0
         return struct.unpack_from(">Q", self.vbmeta, 96)[0]
 
+    @property
+    def descriptors_size(self):
+        """descriptors_size, offset 104 (offset 96 is descriptors_offset)."""
+        if len(self.vbmeta) < 112:
+            return 0
+        return struct.unpack_from(">Q", self.vbmeta, 104)[0]
+
+    @property
+    def descriptors_base(self):
+        """Descriptors live at the start of the auxiliary block + offset.
+
+        AvbVBMetaImageHeader is 256 bytes, the authentication block follows
+        it, then the auxiliary block; descriptors_offset is relative to the
+        auxiliary block (same convention as public_key_offset).
+        """
+        return 256 + self.auth_size + self.descriptors_offset
+
+    @property
+    def descriptors(self):
+        """Parse the descriptor area into [(tag, total_size)]."""
+        found = []
+        start = self.descriptors_base
+        end = start + self.descriptors_size
+        if end > len(self.vbmeta):
+            raise ValueError(f"descriptor area {start}+{self.descriptors_size} "
+                             f"exceeds the vbmeta ({len(self.vbmeta)}B)")
+        off = start
+        while off + 16 <= end:
+            tag, following = struct.unpack_from(">QQ", self.vbmeta, off)
+            total = 16 + following
+            if total < 16 or off + total > end:
+                raise ValueError(
+                    f"vbmeta descriptor at {off} overruns its area "
+                    f"({following} bytes following, {end - off} available)")
+            found.append((tag, total))
+            off += total
+        if off != end:
+            raise ValueError(f"vbmeta descriptor area has {end - off} trailing bytes")
+        return found
+
+    @property
+    def payload_descriptors(self):
+        """Tags that hash the payload itself (reusing them breaks the image)."""
+        return [tag for tag, _ in self.descriptors
+                if tag in AVB_PAYLOAD_DESCRIPTOR_TAGS]
+
     def describe(self):
+        names = ", ".join(AVB_DESCRIPTOR_NAMES.get(tag, f"tag {tag}")
+                          for tag, _ in self.descriptors) or "none"
         return (f"AVB footer v{self.version_major}.{self.version_minor} "
                 f"original_image_size {self.original_image_size}B "
                 f"vbmeta {self.vbmeta_size}B @ {self.vbmeta_offset}B "
-                f"descriptors {self.descriptors_size}B")
+                f"signed {'yes' if self.signed else 'no'} "
+                f"({self.auth_size}B auth, algorithm {self.algorithm}) "
+                f"descriptors {self.descriptors_size}B [{names}]")
 
     def __repr__(self):
         return f"<AvbTail {self.describe()} from {self.source or '?'}>"
