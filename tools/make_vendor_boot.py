@@ -142,9 +142,10 @@ def main():
             sys.exit(f"--avb-template: malformed vbmeta descriptors: {e}")
         if payload_tags:
             names = ", ".join(vbl.AVB_DESCRIPTOR_NAMES[t] for t in payload_tags)
-            sys.exit(f"--avb-template: vbmeta carries {names} descriptor(s); "
-                     "reusing its signature would not cover the repacked "
-                     "payload (re-sign instead)")
+            print(f"warn     : source vbmeta has {names} descriptor(s); copying the "
+                  f"OEM-signed vbmeta unchanged (its payload digest covers the stock "
+                  f"image, not the repacked one -- expected when the bootloader checks "
+                  f"the vbmeta signature/chain only)")
         if not (a.partition_size or a.pad_to):
             sys.exit("--avb needs --partition-size (or --pad-to) = vendor_boot partition size")
 
