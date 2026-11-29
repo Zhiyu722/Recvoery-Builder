@@ -7,6 +7,7 @@ Only standard AOSP layout is assumed:
 
 Nothing in this module is device specific.
 """
+import hashlib
 import struct
 from pathlib import Path
 
@@ -73,11 +74,13 @@ class AvbTail:
         uint64 vbmeta_size;
         uint8  reserved[28];         /* kept byte for byte from the template */
 
-    The embedded vbmeta may be signed (authentication_data_block_size > 0).
-    That signature covers the vbmeta header and auxiliary data, not the
-    payload, so copying it is safe while descriptors_size == 0.  A hash or
-    hashtree descriptor covers the payload: once the ramdisk changes the
-    copied hash no longer matches and the image must be re-signed.
+    The embedded vbmeta is normally signed with the OEM key and chained from
+    vbmeta_a (chain_partition descriptor).  That signature covers the vbmeta
+    header and auxiliary block, not the image payload, so the vbmeta can be
+    copied byte for byte to the new offset.  A hash descriptor still records
+    the stock payload size/digest: after a repack it no longer matches, which
+    is expected when the bootloader verifies the vbmeta signature/chain only
+    (stock SPRD images do exactly this).  hash_check() reports that mismatch.
     """
 
     def __init__(self, version_major=1, version_minor=0, vbmeta=b"",
@@ -162,6 +165,48 @@ class AvbTail:
         """Tags that hash the payload itself (reusing them breaks the image)."""
         return [tag for tag, _ in self.descriptors
                 if tag in AVB_PAYLOAD_DESCRIPTOR_TAGS]
+
+    @property
+    def hash_descriptors(self):
+        """Parsed hash descriptors (tag 2): image_size, salt, digest, name."""
+        out = []
+        off = self.descriptors_base
+        for tag, total in self.descriptors:
+            if tag == 2 and total >= 200:
+                image_size = struct.unpack_from(">Q", self.vbmeta, off + 16)[0]
+                algorithm = self.vbmeta[off + 24:off + 56].rstrip(b"\x00").decode(
+                    "ascii", "replace")
+                name_len = struct.unpack_from(">I", self.vbmeta, off + 56)[0]
+                salt_len = struct.unpack_from(">I", self.vbmeta, off + 60)[0]
+                digest_len = struct.unpack_from(">I", self.vbmeta, off + 64)[0]
+                name = self.vbmeta[off + 132:off + 132 + name_len].decode("utf-8", "replace")
+                s_off = off + 132 + name_len
+                salt = self.vbmeta[s_off:s_off + salt_len]
+                digest = self.vbmeta[s_off + salt_len:s_off + salt_len + digest_len]
+                out.append({
+                    "image_size": image_size,
+                    "algorithm": algorithm,
+                    "salt": salt,
+                    "digest": digest,
+                    "partition_name": name,
+                })
+            off += total
+        return out
+
+    def hash_check(self, payload):
+        """Return [(descriptor, matches)] for every hash descriptor."""
+        payload = bytes(payload)
+        result = []
+        for desc in self.hash_descriptors:
+            data = payload[:desc["image_size"]]
+            if desc["algorithm"] == "sha256":
+                digest = hashlib.sha256(desc["salt"] + data).digest()
+            elif desc["algorithm"] == "sha512":
+                digest = hashlib.sha512(desc["salt"] + data).digest()
+            else:
+                digest = b""
+            result.append((desc, digest == desc["digest"]))
+        return result
 
     def describe(self):
         names = ", ".join(AVB_DESCRIPTOR_NAMES.get(tag, f"tag {tag}")
@@ -336,6 +381,13 @@ def parse(data):
             raise ValueError(f"fragment {i} (type {ftype}) beyond vendor ramdisk")
         img.fragments.append({"type": ftype, "name": name, "board_id": board_id,
                               "offset": roff, "data": ramdisk[roff:roff + size]})
+
+    if not any(f["data"] for f in img.fragments):
+        # SPRD stock images keep the v4 header but leave the fragment table
+        # empty: the whole vendor_ramdisk is the platform fragment.
+        img.fragments = [{"type": 1, "name": "",
+                          "board_id": b"\x00" * BOARD_ID_SIZE,
+                          "offset": 0, "data": ramdisk}]
 
     bc_off = table_off + align(table_size, ps)
     if bc_off + bc_size > len(data):
