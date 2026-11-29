@@ -8,7 +8,9 @@
 - `.github/workflows/twrp_legacy_builder.yml`：Android <8 的旧版 TWRP。
 - `.github/workflows/OrangeFox-Recovery-Builder.yml`：OrangeFox，支持 `recovery` / `boot` / `vendorboot`。
 - `tools/`：解析、生成、校验、重打包 `vendor_boot` 的独立脚本。
-- `prebuilt/vendor_boot_stock.img`：**仅作为示例**的原厂镜像（见 `prebuilt/README.md`），不会被自动使用。
+
+仓库不再附带示例原厂镜像：裁剪过的镜像不能当 AVB 模板，留着只会误导。请通过
+`stock_vendor_boot` 或设备树的 `prebuilt/vendor_boot_stock.img` 提供完整镜像。
 
 ## 工作流用法
 
@@ -36,7 +38,7 @@
 2. 设备树里的 `prebuilt/vendor_boot_stock.img`（推荐，跟随设备树版本走）；
 3. 都没有：`auto` 退化为 `single`，`dual` 直接报错。
 
-仓库自带的 `prebuilt/vendor_boot_stock.img` 不会参与自动查找；需要时请显式填写该路径，或设置 `USE_BUNDLED_STOCK=1`。
+仓库根目录的 `prebuilt/vendor_boot_stock.img` 只在本机自行放置时才会被 `USE_BUNDLED_STOCK=1` 使用，默认不查找。
 
 ### AVB footer
 
