@@ -21,6 +21,9 @@
 #   PAD_TO              auto (default) | <bytes> | 0. auto reads
 #                       BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE from BoardConfig.mk
 #   PERMISSIVE=1        append androidboot.selinux=permissive
+#   TWRP_FASTBOOT_CMDLINE=1  append twrpfastboot=1 so TWRP can enter fastbootd
+#                       when the bootloader boots recovery with
+#                       androidboot.force_normal_boot=1 (default 1, set 0 to skip)
 #   USE_BUNDLED_STOCK=1 allow falling back to prebuilt/vendor_boot_stock.img in
 #                       this repo (that file is only an example for one device)
 #   AVB=1               append the AVB footer + embedded vbmeta (default 1, needs
@@ -222,6 +225,8 @@ TEMPLATE="$BUILT"
 PAD_ARGS=(--pad-to "$PAD_TO")
 PERM_ARGS=()
 [ "${PERMISSIVE:-0}" = "1" ] && PERM_ARGS=(--selinux-permissive)
+FB_ARGS=()
+[ "${TWRP_FASTBOOT_CMDLINE:-1}" = "1" ] && FB_ARGS=(--append-cmdline twrpfastboot=1)
 
 # keep cannot survive AVB=1: the image has to be rewritten to gain the footer,
 # so it is rebuilt in place with its own fragments (avbkeep).
@@ -240,7 +245,7 @@ case "$MODE" in
     set_bootconfig_args "$BUILT"
     python3 "$ROOT/tools/make_vendor_boot.py" \
       --template "$BUILT" \
-      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}" "${BC_ARGS[@]}"
+      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}" "${FB_ARGS[@]}" "${BC_ARGS[@]}"
     ;;
   dual)
     [ -n "$STOCK" ] || { echo "MODE=dual needs STOCK_VENDOR_BOOT" >&2; exit 1; }
@@ -252,7 +257,7 @@ case "$MODE" in
     fi
     python3 "$ROOT/tools/make_vendor_boot.py" \
       --template "$STOCK" --recovery-lz4 "$RECOVERY_LZ4" \
-      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}"
+      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}" "${FB_ARGS[@]}"
     ;;
   single)
     if [ -n "$RECOVERY_LZ4" ]; then
@@ -267,7 +272,7 @@ case "$MODE" in
     set_bootconfig_args "$TEMPLATE"
     python3 "$ROOT/tools/make_vendor_boot.py" \
       --template "$TEMPLATE" --ramdisk-lz4 "$RAMDISK" \
-      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}" "${BC_ARGS[@]}"
+      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}" "${FB_ARGS[@]}" "${BC_ARGS[@]}"
     ;;
   *)
     echo "unknown MODE=$MODE (auto|dual|single|keep)" >&2; exit 1
