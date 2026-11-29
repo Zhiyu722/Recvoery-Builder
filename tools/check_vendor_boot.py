@@ -8,6 +8,10 @@
 Exit code 0 when every image is structurally valid, 1 otherwise.
 Warnings (missing bootconfig, missing recovery fragment, small platform, ...)
 do not fail the check; use --require-platform to make one of them fatal.
+
+The AVB footer at the end of the partition is reported as well. A missing
+footer is only a warning unless --require-avb is given, in which case it is
+fatal: an image without footer cannot pass avb_slot_verify() on the device.
 """
 import argparse
 import hashlib
@@ -18,7 +22,8 @@ from pathlib import Path
 import vendor_boot_lib as vbl
 
 
-def check(path, stock_md5=None, expect_md5=None, require_platform=False, quiet=False):
+def check(path, stock_md5=None, expect_md5=None, require_platform=False, quiet=False,
+          require_avb=False):
     problems = []
     warnings = []
     try:
@@ -39,6 +44,37 @@ def check(path, stock_md5=None, expect_md5=None, require_platform=False, quiet=F
         warnings.append("vendor ramdisk has unused tail bytes")
     print(f"cmdline: {img.cmdline.decode(errors='replace')}")
 
+    # The bootloader reads the load addresses from the header; an all-zero field
+    # makes it jump to address 0 even when every segment is packed correctly.
+    zero_addrs = [n for n, v in (("kernel_addr", img.kernel_addr),
+                                 ("ramdisk_addr", img.ramdisk_addr),
+                                 ("tags_addr", img.tags_addr)) if not v]
+    if zero_addrs:
+        problems.append("header load address is zero: " + ", ".join(zero_addrs))
+    else:
+        print(f"load addresses kernel {img.kernel_addr:#010x} "
+              f"ramdisk {img.ramdisk_addr:#010x} tags {img.tags_addr:#010x}")
+
+    # The bootloader runs avb_slot_verify() on vendor_boot; without the 64 byte
+    # footer at the very end of the partition the verification fails and the
+    # first stage ramdisk is never mounted (kernel panic, exitcode 0x7f00).
+    tail = None
+    try:
+        tail = vbl.parse_avb_tail(data)
+    except ValueError as e:
+        problems.append(f"AVB footer/vbmeta is broken: {e}")
+    if tail is None:
+        msg = ("no AVB footer at the end of the partition (last 4 bytes "
+               f"{data[-4:]!r}) -> avb_slot_verify fails, repack with --avb")
+        (problems if require_avb else warnings).append(msg)
+    else:
+        print(f"avb      : {tail.describe()}")
+        if tail.original_image_size > tail.vbmeta_offset:
+            problems.append("AVB footer original_image_size > vbmeta_offset")
+        if tail.vbmeta_offset != vbl.align(tail.original_image_size, img.page_size):
+            warnings.append(f"vbmeta_offset {tail.vbmeta_offset} is not "
+                            f"align(original_image_size, {img.page_size})")
+
     if img.version == 4:
         table_size, count, entry_size, bc_size = struct.unpack_from("<IIII", data, 2112)
         if count == 0:
@@ -48,9 +84,13 @@ def check(path, stock_md5=None, expect_md5=None, require_platform=False, quiet=F
         if len(img.bootconfig) != bc_size:
             problems.append("bootconfig_size does not match parsed bootconfig")
         if not img.bootconfig:
-            warnings.append("bootconfig is empty")
+            problems.append("bootconfig is empty (androidboot.hardware lost -> ro.hardware unset)")
         elif b"androidboot.hardware" not in img.bootconfig:
-            warnings.append("bootconfig has no androidboot.hardware")
+            if b"=" not in img.bootconfig:
+                problems.append("bootconfig looks like a file path, not key=value params: "
+                                + img.bootconfig.decode(errors="replace").strip())
+            else:
+                problems.append("bootconfig has no androidboot.hardware")
         if b"bootconfig" not in img.cmdline:
             warnings.append("cmdline has no 'bootconfig' token")
 
@@ -106,6 +146,9 @@ def main():
     ap.add_argument("--require-platform", action="store_true",
                     help="treat a missing platform fragment as an error")
     ap.add_argument("--quiet", action="store_true", help="do not print warnings")
+    ap.add_argument("--require-avb", action="store_true",
+                    help="treat a missing AVB footer as an error (use it for images "
+                         "that must boot on a device running avb_slot_verify)")
     a = ap.parse_args()
 
     stock_md5 = None
@@ -117,7 +160,8 @@ def main():
         if stock_md5 is None:
             sys.exit(f"{a.stock}: no platform fragment")
 
-    results = [check(p, stock_md5, a.expect_platform_md5, a.require_platform, a.quiet)
+    results = [check(p, stock_md5, a.expect_platform_md5, a.require_platform, a.quiet,
+                     a.require_avb)
                for p in a.images]
     sys.exit(0 if all(results) else 1)
 
