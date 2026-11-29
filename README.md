@@ -49,7 +49,9 @@
 要求与限制：
 
 - 模板必须是**完整分区镜像**（末 4 字节为 `AVBf`）。裁剪过的镜像（只有数据段，如本项目 `prebuilt` 里那份 27,906,048B 的示例）不能当模板，工作流会直接报错。
-- 模板里的 vbmeta 若带 hashtree/hash descriptor，改数据段后签名会失效；本机型的 vbmeta `descriptors_size == 0`，改数据段无需重签，不能照搬到别的机型。
+- 原厂 `vbmeta_a.img` 是链式校验：`vendor_boot` 一项指向独立公钥（sha1 `4b1fc1cd…`），顶层 vbmeta 里没有 vendor_boot 的 hash；vendor_boot 自己的 vbmeta 由 OEM 私钥签名，只能整段复制。
+- 复制的 vbmeta 若带 hashtree/hash descriptor（tag 1/2），它哈希的是数据段，重打包后必然对不上，签名无法沿用：`check_vendor_boot.py` 会 FAIL，`make_vendor_boot.py --avb` 会直接拒绝。本机原厂据修复说明是 0 个 descriptor，所以 `AVB=1` 可行；换机型先 `avbtool info_image` 看一眼。
+- `check_vendor_boot.py` 现在会打印 `signed yes/no (N B auth, algorithm X)` 和 descriptor 列表，位置按 AVB 规范解析（descriptors 相对 auxiliary block）。
 - 只需要 TWRP、不关心系统启动时可把 `vendor_boot_avb` 设为 `false`（TWRP 本身不校验 footer）。
 
 ### bootconfig
