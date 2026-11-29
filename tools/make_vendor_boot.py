@@ -14,6 +14,11 @@ Examples:
   # replace by type number or name, keep all other stock fragments
   make_vendor_boot.py --template vb.img --fragment dlkm=dlkm.lz4 -o out.img
 
+  # add the AVB footer + embedded vbmeta lifted from the stock image (needed by
+  # bootloaders that run avb_slot_verify on vendor_boot)
+  make_vendor_boot.py --template stock_vb.img --recovery-lz4 twrp.lz4 \
+      --avb --avb-template stock_vb.img --partition-size 104857600 -o out.img
+
 Header v3 has no fragment table: only one ramdisk can be written.
 """
 import argparse
@@ -60,17 +65,38 @@ def main():
     ap.add_argument("--drop", action="append", default=[], metavar="TYPE",
                     help="drop fragments of this type")
     ap.add_argument("--cmdline", help="override the cmdline (default: keep template)")
+    ap.add_argument("--bootconfig-file",
+                    help="override the bootconfig section with this file (used when the "
+                         "template bootconfig holds a path instead of key=value params)")
     ap.add_argument("--selinux-permissive", action="store_true",
                     help="append androidboot.selinux=permissive if not present")
     ap.add_argument("--pad-to", type=int, default=0,
                     help="pad output with zeros to this many bytes (default: 0 = no padding)")
+    ap.add_argument("--avb", action="store_true",
+                    help="append the AVB footer and the embedded vbmeta taken from "
+                         "--avb-template (required when the bootloader verifies the "
+                         "vendor_boot partition tail)")
+    ap.add_argument("--avb-template",
+                    help="image the AVB footer/vbmeta is copied from (default: --template)")
+    ap.add_argument("--partition-size", type=int, default=0,
+                    help="vendor_boot partition size in bytes for --avb "
+                         "(default: --pad-to)")
     ap.add_argument("-o", "--out", required=True)
     a = ap.parse_args()
+
+    if a.partition_size and not a.pad_to:
+        a.pad_to = a.partition_size
 
     try:
         img = vbl.parse(Path(a.template).read_bytes())
     except ValueError as e:
         sys.exit(f"{a.template}: {e}")
+
+    if a.bootconfig_file:
+        try:
+            img.bootconfig = Path(a.bootconfig_file).read_bytes()
+        except OSError as e:
+            sys.exit(f"{a.bootconfig_file}: {e}")
 
     fragments = [dict(f) for f in img.fragments]
 
@@ -102,8 +128,20 @@ def main():
     if a.selinux_permissive and b"androidboot.selinux" not in cmdline:
         cmdline += b" androidboot.selinux=permissive"
 
+    avb = None
+    avb_source = ""
+    if a.avb:
+        avb_source = a.avb_template or a.template
+        try:
+            avb = vbl.load_avb_tail(avb_source, a.partition_size or None)
+        except (OSError, ValueError) as e:
+            sys.exit(f"--avb-template: {e}")
+        if not (a.partition_size or a.pad_to):
+            sys.exit("--avb needs --partition-size (or --pad-to) = vendor_boot partition size")
+
     try:
-        out, content = vbl.build(img, fragments, cmdline=cmdline, pad_to=a.pad_to)
+        out, content = vbl.build(img, fragments, cmdline=cmdline, pad_to=a.pad_to,
+                                 avb=avb, partition_size=a.partition_size)
     except ValueError as e:
         sys.exit(str(e))
     Path(a.out).write_bytes(out)
@@ -116,6 +154,9 @@ def main():
     for f in fragments:
         print(f"fragment : type={f['type']}({vbl.TYPE_NAMES.get(f['type'], '?')}) "
               f"name={f['name'] or '-'} size={len(f['data'])}B")
+    if avb is not None:
+        written = vbl.parse_avb_tail(out, len(out))
+        print(f"avb      : {written.describe()} (template {avb_source})")
     print(f"content  : {content}B"
           + (f" -> {len(out)}B (zero padding {len(out) - content}B)" if a.pad_to else "")
           + f" -> {a.out}")
