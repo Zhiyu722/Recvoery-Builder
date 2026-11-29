@@ -136,6 +136,15 @@ def main():
             avb = vbl.load_avb_tail(avb_source, a.partition_size or None)
         except (OSError, ValueError) as e:
             sys.exit(f"--avb-template: {e}")
+        try:
+            payload_tags = avb.payload_descriptors
+        except ValueError as e:
+            sys.exit(f"--avb-template: malformed vbmeta descriptors: {e}")
+        if payload_tags:
+            names = ", ".join(vbl.AVB_DESCRIPTOR_NAMES[t] for t in payload_tags)
+            sys.exit(f"--avb-template: vbmeta carries {names} descriptor(s); "
+                     "reusing its signature would not cover the repacked "
+                     "payload (re-sign instead)")
         if not (a.partition_size or a.pad_to):
             sys.exit("--avb needs --partition-size (or --pad-to) = vendor_boot partition size")
 
