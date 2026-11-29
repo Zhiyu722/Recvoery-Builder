@@ -65,6 +65,9 @@ def main():
     ap.add_argument("--drop", action="append", default=[], metavar="TYPE",
                     help="drop fragments of this type")
     ap.add_argument("--cmdline", help="override the cmdline (default: keep template)")
+    ap.add_argument("--append-cmdline", action="append", default=[], metavar="TOKEN",
+                    help="append a cmdline token unless it is already present "
+                         "(can be given more than once)")
     ap.add_argument("--bootconfig-file",
                     help="override the bootconfig section with this file (used when the "
                          "template bootconfig holds a path instead of key=value params)")
@@ -125,6 +128,9 @@ def main():
     cmdline = img.cmdline
     if a.cmdline is not None:
         cmdline = a.cmdline.encode()
+    for token in a.append_cmdline:
+        if token.encode() not in cmdline.split():
+            cmdline += b" " + token.encode()
     if a.selinux_permissive and b"androidboot.selinux" not in cmdline:
         cmdline += b" androidboot.selinux=permissive"
 
