@@ -562,6 +562,6 @@ jobs:
           name: "TWRP Build ${{ github.run_id }}"
           body_path: ${{ github.workspace }}/release_body.txt
           draft: false
-          prerelease: true
+          prerelease: false
           files: ${{ github.workspace }}/release_assets/*
           fail_on_unmatched_files: false
