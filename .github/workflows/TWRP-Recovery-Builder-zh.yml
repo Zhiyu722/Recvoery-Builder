@@ -414,11 +414,11 @@ jobs:
           fi
           echo "STOCK_VENDOR_BOOT=$stock" >> "$GITHUB_ENV"
           if [ -n "$stock" ] && [ "$AVB_INPUT" != "false" ]; then
-            if [ "$(tail -c 4 "$stock" | od -An -tx1 | tr -d ' \n')" != "41564266" ]; then
+            if [ "$(tail -c 64 "$stock" | head -c 4 | od -An -tx1 | tr -d ' \n')" != "41564266" ]; then
               echo "::error::$stock 末尾不是 AVBf：该文件是不带 AVB footer 的裁剪镜像，系统侧会 avb_slot_verify 失败（Kernel panic 0x7f00）。请提供完整 vendor_boot 分区镜像（104857600B），或把 vendor_boot_avb 设为 false（仅 TWRP 可用）。"
               exit 1
             fi
-            echo "AVB footer: OK ($(tail -c 4 "$stock"))"
+            echo "AVB footer: OK ($(tail -c 64 "$stock" | head -c 4), 64 bytes at end)"
           fi
           if [ -n "$stock" ]; then
             echo "原厂 vendor_boot: $stock"
