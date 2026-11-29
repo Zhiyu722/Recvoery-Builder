@@ -24,7 +24,7 @@
 | `stock_vendor_boot` / `STOCK_VENDOR_BOOT` | 原厂 `vendor_boot` 的 URL 或路径，可留空 |
 | `vendor_boot_pad_to` / `VENDOR_BOOT_PAD_TO` | `auto`、`0` 或字节数 |
 | `vendor_boot_permissive` / `VENDOR_BOOT_PERMISSIVE` | 是否追加 `androidboot.selinux=permissive` |
-| `twrp_init_as_root` | 删除设备树里的 `recovery/root/init` 覆盖，让 TWRP 自带 init 直接作为 `/init`（默认 true） |
+| `vendor_boot_avb` / `AVB` | 是否补 AVB footer + vbmeta（默认开启；模板必须带合法 footer） |
 
 `vendor_boot` 目标只会在 `vendor_boot_repack != off` 时执行重打包。
 
@@ -38,18 +38,51 @@
 
 仓库自带的 `prebuilt/vendor_boot_stock.img` 不会参与自动查找；需要时请显式填写该路径，或设置 `USE_BUNDLED_STOCK=1`。
 
+### AVB footer
+
+系统侧对 `vendor_boot` 跑 `avb_slot_verify`，分区末尾没有 64 字节 `AVBf` footer 时会失败：
+`avb_slot_verify result:6` → `Failed to mount /system` → `Kernel panic - exitcode=0x00007f00`。
+开启 `vendor_boot_avb` 后会从原厂镜像把 **vbmeta（2304B）+ footer（64B）** 搬到新镜像尾部，分区总长保持 `BOARD_VENDOR_BOOTIMAGE_PARTITION_SIZE`。
+
+要求与限制：
+
+- 模板必须是**完整分区镜像**（末 4 字节为 `AVBf`）。裁剪过的镜像（只有数据段，如本项目 `prebuilt` 里那份 27,906,048B 的示例）不能当模板，工作流会直接报错。
+- 模板里的 vbmeta 若带 hashtree/hash descriptor，改数据段后签名会失效；本机型的 vbmeta `descriptors_size == 0`，改数据段无需重签，不能照搬到别的机型。
+- 只需要 TWRP、不关心系统启动时可把 `vendor_boot_avb` 设为 `false`（TWRP 本身不校验 footer）。
+
+### bootconfig
+
+`BOARD_BOOTCONFIG` 是 **key=value 列表**，不是文件路径：构建时会对每一项 `printf "%s\n"` 后写进
+bootconfig 段。写成 `$(DEVICE_PATH)/prebuilt/bootconfig` 会把路径字符串原样写进镜像，
+`ro.hardware` 不会被设置，first stage init 找不到硬件配置。
+
+`tools/repack_vendor_boot.sh` 遇到这种镜像时，会用 `$DEVICE_TREE/prebuilt/bootconfig`（或仓库根
+`prebuilt/bootconfig`）覆盖 bootconfig 段；`check_vendor_boot.py` 会把「像路径」或缺少
+`androidboot.hardware` 判为 **FAIL**。
+
 ## vendor_boot 重打包模式
 
 | 模式 | platform 片段 | recovery 片段 | 适用情况 |
 | --- | --- | --- | --- |
-| `dual` | 原厂 | 构建产物 | bootloader 支持多片段（header v4） |
+| `dual` | 原厂 | 构建产物 | 原厂本身是多片段，且 bootloader 支持片段表（header v4） |
 | `single` | 构建产物 | 无（合并为 platform） | bootloader 只认单片段，或 `vendor_boot` 里只有 TWRP |
-| `auto` | 有原厂镜像且构建产物含 recovery 片段时用 `dual`，否则 `single` | 同左 | 默认 |
+| `auto` | 原厂为 v4、含 platform 且片段数 > 1 时用 `dual`；否则 `single` | 同左 | 默认 |
 | `off` | 不改动 | 不改动 | 构建产物已可直接使用 |
 
 > 部分设备的 bootloader 会把 `vendor_boot` 里的多个片段拼成一个 initramfs，`dual` 会导致解压失败/无限重启；这类设备请用 `single`。
+> `auto` 只根据镜像结构判断，**不保证 bootloader 真的支持多片段**；原厂只有单片段或拿不准时请用 `single`。
 
-`auto` 在构建产物 platform 已非空且没有 recovery 片段时保持原样（`keep`），不会破坏正常构建。
+`auto` 的判定顺序：
+
+```text
+构建产物有 recovery 片段：
+  原厂 v4 且片段数 > 1 且含 platform  -> dual
+  否则（无原厂 / v3 / 单片段 / 无 platform） -> single
+构建产物没有 recovery 片段但 platform 非空 -> keep
+否则用 ramdisk_dir 打包 -> single
+```
+
+`keep` 不会修改构建产物，只做校验。
 
 ## 工具
 
@@ -68,6 +101,13 @@ python3 tools/make_vendor_boot.py \
   --template stock_vendor_boot.img --recovery-lz4 recovery.lz4 \
   --pad-to 209715200 --out vendor_boot_fixed.img   # 换成目标分区字节数，0=不补
 
+# 同上的完整写法：补 AVB footer + vbmeta，并修正 bootconfig
+python3 tools/make_vendor_boot.py \
+  --template stock_vendor_boot.img --recovery-lz4 recovery.lz4 \
+  --avb --avb-template stock_vendor_boot.img --partition-size 104857600 \
+  --bootconfig-file device/vendor/codename/prebuilt/bootconfig \
+  --out vendor_boot_fixed.img
+
 # 单片段：把 recovery ramdisk 作为 platform，丢掉其他片段
 python3 tools/make_vendor_boot.py \
   --template vendor_boot.img --ramdisk-lz4 recovery.lz4 \
@@ -78,6 +118,9 @@ STOCK_VENDOR_BOOT=stock_vendor_boot.img \
 DEVICE_TREE=device/vendor/codename \
 MODE=auto PAD_TO=auto PERMISSIVE=1 \
 bash tools/repack_vendor_boot.sh out/target/product/codename/vendor_boot.img
+
+# auto 模式回归测试（合成 v3/v4 镜像，不需要真机镜像）
+bash tools/test_repack_auto.sh
 ```
 
 `make_vendor_boot.py` 还支持 `--fragment TYPE=PATH`（如 `--fragment dlkm=dlkm.lz4`）和 `--drop TYPE`，用于保留/替换原厂的其他片段。
