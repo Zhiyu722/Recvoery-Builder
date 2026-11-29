@@ -73,7 +73,7 @@ on:
           - single
           - off
       stock_vendor_boot:
-        description: '原厂 vendor_boot：URL 或仓库/工作区路径；留空则用设备树 prebuilt/vendor_boot_stock.img'
+        description: '原厂 vendor_boot（完整分区镜像，AVB 开启时必须带 footer）：URL 或仓库/工作区路径；留空则用设备树 prebuilt/vendor_boot_stock.img'
         required: false
         default: ''
         type: string
@@ -86,6 +86,12 @@ on:
         description: '在 cmdline 追加 androidboot.selinux=permissive'
         required: true
         default: false
+        type: boolean
+
+      vendor_boot_avb:
+        description: '给 vendor_boot 补 AVB footer + vbmeta（系统侧 avb_slot_verify 需要；模板必须带合法 footer）'
+        required: true
+        default: true
         type: boolean
 
       upload_zip:
@@ -113,9 +119,9 @@ on:
         type: boolean
 
       twrp_init_as_root:
-        description: '把 TWRP 自带 init 直接作为 /init（删除设备树 recovery/root/init 覆盖）'
+        description: '把 TWRP 自带 init 直接作为 /init（删除设备树 recovery/root/init 覆盖）；设备树 init 先跑原厂 first stage 时应保持 false'
         required: true
-        default: true
+        default: false
         type: boolean
 
 jobs:
@@ -387,6 +393,7 @@ jobs:
         if: github.event.inputs.build_target == 'vendor_boot' && github.event.inputs.vendor_boot_repack != 'off'
         env:
           STOCK_INPUT: ${{ github.event.inputs.stock_vendor_boot }}
+          AVB_INPUT: ${{ github.event.inputs.vendor_boot_avb }}
           DEVICE_TREE_DIR: ${{ github.workspace }}/twrp/${{ github.event.inputs.device_tree_path }}
         run: |
           set -euo pipefail
@@ -406,10 +413,21 @@ jobs:
             stock="$DEVICE_TREE_DIR/prebuilt/vendor_boot_stock.img"
           fi
           echo "STOCK_VENDOR_BOOT=$stock" >> "$GITHUB_ENV"
+          if [ -n "$stock" ] && [ "$AVB_INPUT" != "false" ]; then
+            if [ "$(tail -c 4 "$stock" | od -An -tx1 | tr -d ' \n')" != "41564266" ]; then
+              echo "::error::$stock 末尾不是 AVBf：该文件是不带 AVB footer 的裁剪镜像，系统侧会 avb_slot_verify 失败（Kernel panic 0x7f00）。请提供完整 vendor_boot 分区镜像（104857600B），或把 vendor_boot_avb 设为 false（仅 TWRP 可用）。"
+              exit 1
+            fi
+            echo "AVB footer: OK ($(tail -c 4 "$stock"))"
+          fi
           if [ -n "$stock" ]; then
             echo "原厂 vendor_boot: $stock"
             python3 tools/check_vendor_boot.py "$stock" || true
           else
+            if [ "$AVB_INPUT" != "false" ]; then
+              echo "::error::已开启 vendor_boot_avb 但没有原厂镜像可作 AVB 模板：请在 stock_vendor_boot 填完整分区镜像的 URL/路径（留空只找设备树 prebuilt/vendor_boot_stock.img），或关闭 vendor_boot_avb。"
+              exit 1
+            fi
             echo "未提供原厂 vendor_boot：dual 模式不可用，auto 将退化为 single"
           fi
 
@@ -419,6 +437,7 @@ jobs:
           MODE: ${{ github.event.inputs.vendor_boot_repack }}
           PAD_TO: ${{ github.event.inputs.vendor_boot_pad_to }}
           PERMISSIVE: ${{ github.event.inputs.vendor_boot_permissive == 'true' && '1' || '0' }}
+          AVB: ${{ github.event.inputs.vendor_boot_avb == 'true' && '1' || '0' }}
           DEVICE_TREE: ${{ github.workspace }}/twrp/${{ github.event.inputs.device_tree_path }}
         run: |
           set -e
