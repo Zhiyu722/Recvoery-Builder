@@ -198,9 +198,9 @@ pack_dir() {
 
 if [ "$MODE" = "auto" ]; then
   if [ -n "$RECOVERY_LZ4" ]; then
-    if [ "$STOCK_VERSION" -ge 4 ] && [ "$STOCK_FRAGMENTS" -gt 1 ] && [ "$STOCK_HAS_PLATFORM" = 1 ]; then
+    if [ -n "$STOCK" ] && [ "$STOCK_HAS_PLATFORM" = 1 ]; then
       MODE=dual
-      echo "== auto: stock is v4 with multiple fragments -> dual"
+      echo "== auto: stock provides a platform fragment -> dual"
     else
       MODE=single
       echo "== auto: stock is missing, v3, or single-fragment -> single"
