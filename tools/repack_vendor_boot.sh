@@ -7,8 +7,9 @@
 # dual-fragment image that some bootloaders cannot consume. This script rebuilds
 # the image from a template and lets you choose the layout:
 #
-#   MODE=auto    keep if platform is already populated; otherwise dual when a
-#                v4 stock image and a built recovery fragment exist; else single
+#   MODE=auto    keep if platform is already populated; otherwise dual only when
+#                the stock image is v4, has a platform fragment and more than one
+#                fragment (bootloader already handles a fragment table); else single
 #   MODE=dual    platform = stock platform, recovery = built recovery fragment
 #   MODE=single  platform = built recovery fragment (or ramdisk_dir), one fragment
 #   MODE=keep    leave the built image untouched (verify only)
@@ -22,6 +23,16 @@
 #   PERMISSIVE=1        append androidboot.selinux=permissive
 #   USE_BUNDLED_STOCK=1 allow falling back to prebuilt/vendor_boot_stock.img in
 #                       this repo (that file is only an example for one device)
+#   AVB=1               append the AVB footer + embedded vbmeta (default 1, needs
+#                       a stock/AVB_TEMPLATE image and a partition size; AVB=0
+#                       restores the old structural-only pack)
+#   AVB_TEMPLATE        image the footer/vbmeta is lifted from (default: STOCK)
+#   PARTITION_SIZE      vendor_boot partition size in bytes (default: PAD_TO)
+#
+# Options (may be mixed with the two positional arguments):
+#   --avb | --no-avb    force the AVB footer on/off
+#   --avb-template IMG  image whose AVB footer/vbmeta is reused
+#   --partition-size N  vendor_boot partition size used by the footer
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -31,6 +42,32 @@ MODE="${MODE:-auto}"
 PAD_TO="${PAD_TO:-auto}"
 STOCK="${STOCK_VENDOR_BOOT:-}"
 DEVICE_TREE="${DEVICE_TREE:-}"
+AVB="${AVB:-1}"
+AVB_TEMPLATE="${AVB_TEMPLATE:-}"
+PARTITION_SIZE="${PARTITION_SIZE:-}"
+
+# BOARD_BOOTCONFIG is a key=value list, but a device tree that points it at a
+# file makes the build embed the *path* as the bootconfig section. Recover from
+# that by reusing the device tree's prebuilt/bootconfig when it is available.
+BC_FILE=""
+if [ -n "$DEVICE_TREE" ] && [ -f "$DEVICE_TREE/prebuilt/bootconfig" ]; then
+  BC_FILE="$DEVICE_TREE/prebuilt/bootconfig"
+elif [ -f "$ROOT/prebuilt/bootconfig" ]; then
+  BC_FILE="$ROOT/prebuilt/bootconfig"
+fi
+
+# options may follow the two positional arguments
+shift $(( $# > 2 ? 2 : $# ))
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --avb) AVB=1 ;;
+    --no-avb) AVB=0 ;;
+    --avb-template) AVB_TEMPLATE="${2:?--avb-template needs an image path}"; shift ;;
+    --partition-size) PARTITION_SIZE="${2:?--partition-size needs a size}"; shift ;;
+    *) echo "unknown option: $1" >&2; exit 1 ;;
+  esac
+  shift
+done
 
 [ -f "$BUILT" ] || { echo "missing built image: $BUILT" >&2; exit 1; }
 
@@ -52,16 +89,20 @@ find_stock() {
 
 STOCK=$(find_stock || true)
 STOCK_VERSION=0
+STOCK_FRAGMENTS=0
+STOCK_HAS_PLATFORM=0
 if [ -n "$STOCK" ]; then
   [ -f "$STOCK" ] || { echo "stock image not found: $STOCK" >&2; exit 1; }
-  STOCK_VERSION=$(python3 - "$STOCK" "$ROOT/tools" <<'PY'
+  STOCK_META=$(python3 - "$STOCK" "$ROOT/tools" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[2])
 import vendor_boot_lib as vbl
-print(vbl.parse(open(sys.argv[1], "rb").read()).version)
+img = vbl.parse(open(sys.argv[1], "rb").read())
+print(img.version, len(img.fragments), int(any(f["type"] == 1 for f in img.fragments)))
 PY
   ) || { echo "cannot parse stock image: $STOCK" >&2; exit 1; }
-  echo "== stock vendor_boot: $STOCK (header v$STOCK_VERSION)"
+  read -r STOCK_VERSION STOCK_FRAGMENTS STOCK_HAS_PLATFORM <<< "$STOCK_META"
+  echo "== stock vendor_boot: $STOCK (header v$STOCK_VERSION, $STOCK_FRAGMENTS fragment(s))"
 else
   echo "== no stock vendor_boot (dual mode and platform comparison disabled)"
 fi
@@ -84,8 +125,59 @@ if [ "$PAD_TO" = "auto" ]; then
   [ "$PAD_TO" = "0" ] && echo "== no padding target found; output keeps its natural size"
 fi
 
+# ---- resolve the AVB footer --------------------------------------------------
+# Without a footer at the end of the partition avb_slot_verify() fails and the
+# bootloader never mounts the vendor ramdisk (kernel panic, exitcode 0x7f00).
+AVB_ON=0
+AVB_ARGS=()
+if [ "$AVB" != "0" ]; then
+  [ -z "$AVB_TEMPLATE" ] && AVB_TEMPLATE="$STOCK"
+  [ -n "$AVB_TEMPLATE" ] || {
+    echo "AVB=1 needs AVB_TEMPLATE or STOCK_VENDOR_BOOT (an image that carries a footer)" >&2
+    echo "      set AVB=0 to pack without the footer (image will not pass avb_slot_verify)" >&2
+    exit 1
+  }
+  [ -f "$AVB_TEMPLATE" ] || { echo "AVB template not found: $AVB_TEMPLATE" >&2; exit 1; }
+  [ -z "$PARTITION_SIZE" ] && PARTITION_SIZE="$PAD_TO"
+  case "$PARTITION_SIZE" in
+    ""|0)
+      echo "AVB=1 needs PARTITION_SIZE (or a PAD_TO from BoardConfig.mk);" >&2
+      echo "  e.g. PARTITION_SIZE=104857600" >&2
+      exit 1
+      ;;
+  esac
+  AVB_ON=1
+  AVB_ARGS=(--avb --avb-template "$AVB_TEMPLATE" --partition-size "$PARTITION_SIZE")
+  echo "== AVB footer enabled (vbmeta+footer from $AVB_TEMPLATE, partition $PARTITION_SIZE B)"
+fi
+
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
+
+# A v4 bootconfig without androidboot.hardware (typically a bare path) leaves
+# ro.hardware unset and the first stage init cannot mount anything.
+needs_bootconfig_fix() {
+  python3 - "$1" "$ROOT/tools" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[2])
+import vendor_boot_lib as vbl
+img = vbl.parse(open(sys.argv[1], "rb").read())
+bc = img.bootconfig
+sys.exit(0 if img.version == 4 and b"androidboot.hardware" not in bc else 1)
+PY
+}
+
+BC_ARGS=()
+set_bootconfig_args() {
+  BC_ARGS=()
+  needs_bootconfig_fix "$1" || return 0
+  if [ -n "$BC_FILE" ]; then
+    BC_ARGS=(--bootconfig-file "$BC_FILE")
+    echo "== template bootconfig lacks androidboot.hardware; using $BC_FILE" >&2
+  else
+    echo "== WARNING: template bootconfig lacks androidboot.hardware and no prebuilt/bootconfig was found" >&2
+  fi
+}
 
 # ---- find the built recovery fragment ---------------------------------------
 RECOVERY_LZ4=""
@@ -105,10 +197,14 @@ pack_dir() {
 }
 
 if [ "$MODE" = "auto" ]; then
-  if [ -n "$STOCK" ] && [ "$STOCK_VERSION" -ge 4 ] && [ -n "$RECOVERY_LZ4" ]; then
-    MODE=dual
-  elif [ -n "$RECOVERY_LZ4" ]; then
-    MODE=single
+  if [ -n "$RECOVERY_LZ4" ]; then
+    if [ "$STOCK_VERSION" -ge 4 ] && [ "$STOCK_FRAGMENTS" -gt 1 ] && [ "$STOCK_HAS_PLATFORM" = 1 ]; then
+      MODE=dual
+      echo "== auto: stock is v4 with multiple fragments -> dual"
+    else
+      MODE=single
+      echo "== auto: stock is missing, v3, or single-fragment -> single"
+    fi
   elif [ "$PLATFORM_SIZE" -gt 0 ]; then
     MODE=keep
   elif pack_dir; then
@@ -127,11 +223,24 @@ PAD_ARGS=(--pad-to "$PAD_TO")
 PERM_ARGS=()
 [ "${PERMISSIVE:-0}" = "1" ] && PERM_ARGS=(--selinux-permissive)
 
+# keep cannot survive AVB=1: the image has to be rewritten to gain the footer,
+# so it is rebuilt in place with its own fragments (avbkeep).
+if [ "$AVB_ON" = "1" ] && [ "$MODE" = "keep" ]; then
+  MODE=avbkeep
+  echo "== AVB=1 -> keep becomes avbkeep (image is rebuilt so the footer is written)"
+fi
+
 case "$MODE" in
   keep)
     echo "== keeping the built image as-is (platform fragment already populated)"
     python3 "$ROOT/tools/check_vendor_boot.py" "$BUILT"
     exit 0
+    ;;
+  avbkeep)
+    set_bootconfig_args "$BUILT"
+    python3 "$ROOT/tools/make_vendor_boot.py" \
+      --template "$BUILT" \
+      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}" "${BC_ARGS[@]}"
     ;;
   dual)
     [ -n "$STOCK" ] || { echo "MODE=dual needs STOCK_VENDOR_BOOT" >&2; exit 1; }
@@ -143,7 +252,7 @@ case "$MODE" in
     fi
     python3 "$ROOT/tools/make_vendor_boot.py" \
       --template "$STOCK" --recovery-lz4 "$RECOVERY_LZ4" \
-      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}"
+      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}"
     ;;
   single)
     if [ -n "$RECOVERY_LZ4" ]; then
@@ -155,9 +264,10 @@ case "$MODE" in
     else
       echo "MODE=single needs a recovery/platform fragment or ramdisk_dir" >&2; exit 1
     fi
+    set_bootconfig_args "$TEMPLATE"
     python3 "$ROOT/tools/make_vendor_boot.py" \
       --template "$TEMPLATE" --ramdisk-lz4 "$RAMDISK" \
-      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}"
+      --out "$WORK/vendor_boot_fixed.img" "${PAD_ARGS[@]}" "${PERM_ARGS[@]}" "${AVB_ARGS[@]}" "${BC_ARGS[@]}"
     ;;
   *)
     echo "unknown MODE=$MODE (auto|dual|single|keep)" >&2; exit 1
@@ -165,13 +275,15 @@ case "$MODE" in
 esac
 
 echo "== verify =="
+CHECK_ARGS=()
+[ "$AVB_ON" = "1" ] && CHECK_ARGS=(--require-avb)
 if [ "$MODE" = "dual" ] && [ -n "$STOCK" ]; then
-  python3 "$ROOT/tools/check_vendor_boot.py" --stock "$STOCK" "$WORK/vendor_boot_fixed.img"
+  python3 "$ROOT/tools/check_vendor_boot.py" --stock "$STOCK" "${CHECK_ARGS[@]}" "$WORK/vendor_boot_fixed.img"
 elif [ "$MODE" = "single" ]; then
   python3 "$ROOT/tools/check_vendor_boot.py" --require-platform \
-    --expect-platform-md5 "$(md5sum "$RAMDISK" | cut -d' ' -f1)" "$WORK/vendor_boot_fixed.img"
+    --expect-platform-md5 "$(md5sum "$RAMDISK" | cut -d' ' -f1)" "${CHECK_ARGS[@]}" "$WORK/vendor_boot_fixed.img"
 else
-  python3 "$ROOT/tools/check_vendor_boot.py" --require-platform "$WORK/vendor_boot_fixed.img"
+  python3 "$ROOT/tools/check_vendor_boot.py" --require-platform "${CHECK_ARGS[@]}" "$WORK/vendor_boot_fixed.img"
 fi
 
 [ -f "$BUILT.orig" ] || cp -f "$BUILT" "$BUILT.orig"
