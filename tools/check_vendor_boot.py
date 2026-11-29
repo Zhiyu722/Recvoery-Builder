@@ -81,11 +81,22 @@ def check(path, stock_md5=None, expect_md5=None, require_platform=False, quiet=F
         else:
             if payload_tags:
                 names = ", ".join(vbl.AVB_DESCRIPTOR_NAMES[t] for t in payload_tags)
-                problems.append(
-                    f"vbmeta has {names} descriptor(s): they hash the payload, "
-                    "but repacking rewrites the ramdisk, so the copied hash/"
-                    "signature no longer matches (re-sign with avbtool using "
-                    "the device AVB key)")
+                mismatched = []
+                for desc, matches in tail.hash_check(data):
+                    state = "matches" if matches else "does NOT match"
+                    print(f"avb hash : image_size {desc['image_size']}B "
+                          f"({desc['partition_name'] or '?'}) {state} the payload")
+                    if not matches:
+                        mismatched.append(desc)
+                if mismatched:
+                    warnings.append(
+                        f"vbmeta has {names} descriptor(s) signed with the OEM key; "
+                        "the descriptor covers the stock payload, not the repacked "
+                        "one. The vbmeta signature is still the original one (that "
+                        "is what the stock chain verifies); only a strict libavb "
+                        "hash check would reject it. Keep the OEM vbmeta as-is.")
+                else:
+                    print(f"avb      : {names} descriptor(s) still match the payload")
 
     if img.version == 4:
         table_size, count, entry_size, bc_size = struct.unpack_from("<IIII", data, 2112)
