@@ -350,16 +350,16 @@ jobs:
 
           echo "✅ Himax 触摸补丁已应用"
 
-      - name: 应用 TWRP 主题修复
+      - name: 应用 Fastbootd 主题修复
         run: |
-          SRC="twrp/${{ github.event.inputs.device_tree_path }}/recovery/root/twres"
-          if [ ! -f "$SRC/portrait.xml" ] || [ ! -f "$SRC/ui.xml" ]; then
-            echo "❌ 设备树缺少 $SRC/portrait.xml 或 $SRC/ui.xml"
+          SRC="twrp/${{ github.event.inputs.device_tree_path }}/recovery/root/twres/portrait.xml"
+          DST="twrp/bootable/recovery/gui/theme/common/portrait.xml"
+          if [ ! -f "$SRC" ]; then
+            echo "❌ 设备树缺少 $SRC"
             exit 1
           fi
-          cp "$SRC/portrait.xml" "twrp/bootable/recovery/gui/theme/common/portrait.xml"
-          cp "$SRC/ui.xml" "twrp/bootable/recovery/gui/theme/portrait_hdpi/ui.xml"
-          echo "✅ TWRP 主题已应用: $SRC -> common/portrait.xml + portrait_hdpi/ui.xml"
+          cp "$SRC" "$DST"
+          echo "✅ Fastbootd 主题已应用: $SRC -> $DST"
 
       - name: 编译 recovery 镜像
         if: github.event.inputs.build_target == 'recovery'
