@@ -280,6 +280,13 @@ jobs:
           cd twrp
           repo sync --force-sync --no-tags --no-clone-bundle -j$(nproc)
 
+      - name: 应用 A8 设备树源码补丁
+        if: github.event.inputs.device_tree_path == 'device/EEBBK/P24NH270'
+        run: |
+          set -euo pipefail
+          test "$(git -C twrp/device/EEBBK/P24NH270 rev-parse HEAD)" = "2ad16dd3d2fe404964ce14ec3c6fe8f1ae443424"
+          bash twrp/device/EEBBK/P24NH270/prebuilt/sourcecode/patch.sh
+
       - name: 将 TWRP init 作为 /init
         if: github.event.inputs.twrp_init_as_root == 'true'
         run: |
@@ -422,6 +429,10 @@ jobs:
             esac
           elif [ -f "$DEVICE_TREE_DIR/prebuilt/vendor_boot_stock.img" ]; then
             stock="$DEVICE_TREE_DIR/prebuilt/vendor_boot_stock.img"
+          fi
+          if [ -n "$stock" ] && gzip -t "$stock" 2>/dev/null; then
+            gzip -dc "$stock" > "$RUNNER_TEMP/vendor_boot_stock.raw.img"
+            stock="$RUNNER_TEMP/vendor_boot_stock.raw.img"
           fi
           echo "STOCK_VENDOR_BOOT=$stock" >> "$GITHUB_ENV"
           if [ -n "$stock" ] && [ "$AVB_INPUT" != "false" ]; then

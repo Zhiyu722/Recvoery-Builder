@@ -194,9 +194,35 @@ PLATFORM_SIZE=$(python3 "$ROOT/tools/extract_fragment.py" "$BUILT" --type 1 --ou
   >/dev/null 2>&1 && stat -c%s "$WORK/platform.lz4" || echo 0)
 [ "$PLATFORM_SIZE" -le 8 ] && PLATFORM_SIZE=0
 
+# first_stage_ramdisk fstab files of Unisoc stock images carry avb=/avb_keys=
+# tokens; first stage fs_mgr then verifies the logical partitions against OEM
+# keys and mount fails on a modified (TWRP) super. Strip them before packing.
+# FSTAB_STRIP=0 disables, FSTAB_STRIP_HOST=1 also patches the host copy.
+# Works on a private copy inside $WORK unless FSTAB_STRIP_HOST=1, so a dry
+# run never rewrites the ramdisk tree the caller passed in.
+HOST_STRIP_NOTE=""
+strip_first_stage() {
+  [ "${FSTAB_STRIP:-1}" = "1" ] || return 0
+  [ -n "$REC_ROOT" ] && [ -d "$REC_ROOT/first_stage_ramdisk" ] || return 0
+  [ -f "$ROOT/tools/strip_fs_avb.py" ] || { echo "== strip_fs_avb: tools/strip_fs_avb.py missing, first_stage fstab left as-is" >&2; return 0; }
+  if [ "${FSTAB_STRIP_HOST:-0}" = "1" ]; then
+    TARGET="$REC_ROOT"
+    HOST_STRIP_NOTE="(host tree $REC_ROOT patched in place)"
+  else
+    [ -d "$WORK/fs_strip" ] || { mkdir -p "$WORK/fs_strip"; cp -a "$REC_ROOT" "$WORK/fs_strip/root"; }
+    TARGET="$WORK/fs_strip/root"
+    HOST_STRIP_NOTE="(private copy; set FSTAB_STRIP_HOST=1 to patch $REC_ROOT)"
+  fi
+  python3 "$ROOT/tools/strip_fs_avb.py" "$TARGET" | tail -1
+  echo "== strip_fs_avb: $HOST_STRIP_NOTE"
+}
+
 pack_dir() {
   [ -n "$REC_ROOT" ] && [ -d "$REC_ROOT" ] || return 1
-  ( cd "$REC_ROOT" && find . | cpio -o -H newc --quiet | lz4 -l -12 -f - "$WORK/from_dir.lz4" -q )
+  strip_first_stage
+  PACK_ROOT="$REC_ROOT"
+  [ -d "$WORK/fs_strip/root" ] && PACK_ROOT="$WORK/fs_strip/root"
+  ( cd "$PACK_ROOT" && find . | cpio -o -H newc --quiet | lz4 -l -12 -f - "$WORK/from_dir.lz4" -q )
 }
 
 if [ "$MODE" = "auto" ]; then
