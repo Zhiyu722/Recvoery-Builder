@@ -284,7 +284,7 @@ jobs:
         if: github.event.inputs.device_tree_path == 'device/EEBBK/P24NH270'
         run: |
           set -euo pipefail
-          test "$(git -C twrp/device/EEBBK/P24NH270 rev-parse HEAD)" = "2ad16dd3d2fe404964ce14ec3c6fe8f1ae443424"
+          test "$(git -C twrp/device/EEBBK/P24NH270 rev-parse HEAD)" = "b9127e9002ad9672d23fc94a2fd5df842b1bf3f5"
           bash twrp/device/EEBBK/P24NH270/prebuilt/sourcecode/patch.sh
 
       - name: 将 TWRP init 作为 /init
